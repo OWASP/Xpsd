@@ -280,8 +280,12 @@ func ExtractJSON(s string) string {
 func ExtractJSONBlock(text string) string {
 	text = strings.TrimSpace(text)
 
-	// Already clean JSON.
+	// Already clean JSON. Keep only the first complete JSON value: local models
+	// (e.g. gpt-oss via LM Studio) may append a stray "}" after the object.
 	if strings.HasPrefix(text, "{") {
+		if v := firstJSONValue(text); v != "" {
+			return v
+		}
 		return text
 	}
 
@@ -307,12 +311,95 @@ func ExtractJSONBlock(text string) string {
 		}
 	}
 
-	// Bare { ... } block.
+	// Bare { ... } block. Prefer the first complete JSON value.
 	first := strings.Index(text, "{")
+	if first >= 0 {
+		if v := firstJSONValue(text[first:]); v != "" {
+			return v
+		}
+	}
 	last := strings.LastIndex(text, "}")
 	if first >= 0 && last > first {
 		return strings.TrimSpace(text[first : last+1])
 	}
 
 	return ""
+}
+
+// firstJSONValue decodes the first complete JSON value in s and returns it,
+// ignoring anything after it. Returns "" when s does not start with valid JSON.
+func firstJSONValue(s string) string {
+	decode := func(in string) string {
+		var raw json.RawMessage
+		if err := json.NewDecoder(strings.NewReader(in)).Decode(&raw); err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	if v := decode(s); v != "" {
+		return v
+	}
+	// Some local models write a raw newline or tab inside a JSON string,
+	// which encoding/json rejects. Escape those and try once more.
+	fixed := escapeControlCharsInStrings(s)
+	if v := decode(fixed); v != "" {
+		return v
+	}
+	// gpt-oss sometimes emits a stray ")" before the closing brace.
+	// Parentheses are never valid outside JSON strings, so dropping them
+	// cannot change the meaning of the object.
+	return decode(dropParensOutsideStrings(fixed))
+}
+
+// dropParensOutsideStrings removes "(" and ")" that appear outside JSON
+// string literals. Parentheses inside strings are kept.
+func dropParensOutsideStrings(s string) string {
+	var b strings.Builder
+	inStr, esc := false, false
+	for _, r := range s {
+		switch {
+		case esc:
+			esc = false
+		case inStr && r == '\\':
+			esc = true
+		case r == '"':
+			inStr = !inStr
+		case !inStr && (r == '(' || r == ')'):
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// escapeControlCharsInStrings escapes raw control characters (U+0000-U+001F)
+// that appear inside JSON string literals. Whitespace between tokens is left
+// as is, because it is valid JSON.
+func escapeControlCharsInStrings(s string) string {
+	var b strings.Builder
+	inStr, esc := false, false
+	for _, r := range s {
+		switch {
+		case esc:
+			esc = false
+		case inStr && r == '\\':
+			esc = true
+		case r == '"':
+			inStr = !inStr
+		case inStr && r < 0x20:
+			switch r {
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
